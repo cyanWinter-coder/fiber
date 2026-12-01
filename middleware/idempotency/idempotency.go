@@ -1,8 +1,10 @@
 package idempotency
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"slices"
 	"sync"
@@ -101,6 +103,11 @@ func New(config ...Config) fiber.Handler {
 	// against the canonical-case names fasthttp reports stays allocation-free.
 	keepResponseHeaders := slices.Clone(cfg.KeepResponseHeaders)
 
+	// inFlight holds the fingerprints of the requests this process is still
+	// handling, so a concurrent one with another payload can be refused before
+	// the response it would replay exists.
+	flights := &inFlight{}
+
 	// keepHeader reports whether a header the handler wrote is stored and a
 	// stored one is replayed: with no list, every header but the cookies, which
 	// only a name in the list keeps; with one, the named headers alone.
@@ -113,13 +120,25 @@ func New(config ...Config) fiber.Handler {
 		})
 	}
 
-	maybeWriteCachedResponse := func(c fiber.Ctx, key string) (bool, error) {
-		if val, err := cfg.Storage.GetWithContext(c, key); err != nil {
+	// maybeWriteCachedResponse replays the response stored under key when one
+	// exists. It reports handled=true after answering the request. A stored
+	// entry whose fingerprint differs from the request's own, both non-empty,
+	// answers nothing and returns ErrFingerprintMismatch: the key belongs to
+	// another request.
+	maybeWriteCachedResponse := func(c fiber.Ctx, key, fingerprint string) (bool, error) {
+		if val, err := cfg.Storage.GetWithContext(context.WithoutCancel(c.Context()), key); err != nil {
 			return false, fmt.Errorf("failed to read response: %w", err)
 		} else if val != nil {
 			var res response
 			if _, err := res.UnmarshalMsg(val); err != nil {
 				return false, fmt.Errorf("failed to unmarshal response: %w", err)
+			}
+
+			// Both non-empty and unequal: the key was first used by a different
+			// request. An entry or request without a fingerprint keeps the
+			// key-alone behavior of an instance configured without one.
+			if fingerprint != "" && res.Fingerprint != "" && fingerprint != res.Fingerprint {
+				return false, ErrFingerprintMismatch
 			}
 
 			_ = c.Status(res.StatusCode)
@@ -184,6 +203,14 @@ func New(config ...Config) fiber.Handler {
 			storageKey = entryKey[len(storagePrefix):]
 		}
 
+		// Computed once, before the handler can consume or rewrite the body: the
+		// fingerprint is what a later request has to match. An empty result
+		// opts this request out of fingerprint conflict detection.
+		fingerprint := ""
+		if cfg.RequestFingerprint != nil {
+			fingerprint = cfg.RequestFingerprint(c)
+		}
+
 		// The pass that holds the lock stores the response. The keys are internal state, kept on the RequestCtx past Locals.
 		held, holding := c.RequestCtx().UserValue(localsKeyHeld).(*heldKeys)
 		if holding && slices.Contains(held.keys, storageKey) {
@@ -191,21 +218,63 @@ func New(config ...Config) fiber.Handler {
 		}
 
 		// First-pass: if the idempotency key is in the storage, get and return the response
-		if ok, err := maybeWriteCachedResponse(c, entryKey); err != nil {
+		if ok, err := maybeWriteCachedResponse(c, entryKey, fingerprint); err != nil {
+			if errors.Is(err, ErrFingerprintMismatch) {
+				return err
+			}
 			return fmt.Errorf("failed to write cached response at fastpath: %w", err)
 		} else if ok {
 			return nil
 		}
 
-		if err := cfg.Lock.Lock(storageKey); err != nil {
-			return fmt.Errorf("failed to lock: %w", err)
+		// A key whose response could not be stored refuses further requests
+		// instead of letting them run the write again; the tombstone outlives
+		// the lock of the request that failed.
+		if failed, err := flights.failed(storageKey); failed {
+			return fmt.Errorf("an earlier request failed to save its response: %w", err)
+		}
+
+		// A fingerprinted request first probes the lock: one another request
+		// holds means a write is in flight, and only an identical retry may wait
+		// for its response. Without a fingerprint, every request keeps the
+		// wait-and-replay behavior and goes straight to the blocking Lock.
+		tryLock, canTry := cfg.Lock.(TryLocker)
+		lockedByProbe := false
+		if fingerprint != "" && canTry {
+			acquired, err := tryLock.TryLock(storageKey)
+			if err != nil {
+				return fmt.Errorf("failed to lock: %w", err)
+			}
+			if acquired {
+				lockedByProbe = true
+			} else if entry, ok := flights.lookup(storageKey); ok && entry.fingerprint != "" && entry.fingerprint != fingerprint {
+				// The holder is still running, so the storage cannot answer
+				// yet: a different request under the same key is refused
+				// before its handler can run a second business write.
+				return ErrRequestInFlight
+			}
+		}
+		if !lockedByProbe {
+			// Either a probe that lost to an identical request, which waits for
+			// the holder to store its response, or a request without a
+			// fingerprint or a TryLocker, which always waits.
+			if err := cfg.Lock.Lock(storageKey); err != nil {
+				return fmt.Errorf("failed to lock: %w", err)
+			}
 		}
 		if !holding {
 			held = acquireHeldKeys()
 			c.RequestCtx().SetUserValue(localsKeyHeld, held)
 		}
 		held.keys = append(held.keys, storageKey)
+
+		// Register the in-flight request while its lock is held. The registry is
+		// what a probing request reads to decide between waiting and conflict,
+		// and it stays until the handler has finished, so a canceled request
+		// keeps reporting an operation in flight.
+		flight := flights.begin(storageKey, fingerprint)
 		defer func() {
+			flights.end(storageKey, flight)
 			n := len(held.keys) - 1
 			held.keys[n] = ""
 			held.keys = held.keys[:n]
@@ -213,16 +282,29 @@ func New(config ...Config) fiber.Handler {
 				c.RequestCtx().SetUserValue(localsKeyHeld, nil)
 				heldKeysPool.Put(held)
 			}
+			// Unlock runs only as the handler returns, whatever the client did
+			// with its connection: a request it canceled still holds the lock
+			// for the write it started, so a retry cannot pass while that write
+			// is running.
 			if err := cfg.Lock.Unlock(storageKey); err != nil {
 				log.Errorf("[IDEMPOTENCY] failed to unlock key %q: %v", maskKey(key), err)
 			}
 		}()
 
 		// Lock acquired. If the idempotency key now is in the storage, get and return the response
-		if ok, err := maybeWriteCachedResponse(c, entryKey); err != nil {
+		if ok, err := maybeWriteCachedResponse(c, entryKey, fingerprint); err != nil {
+			if errors.Is(err, ErrFingerprintMismatch) {
+				return err
+			}
 			return fmt.Errorf("failed to write cached response while locked: %w", err)
 		} else if ok {
 			return nil
+		}
+
+		// The holder of an earlier attempt may have failed to save while this
+		// request waited for the lock; do not run the handler now.
+		if failed, err := flights.failed(storageKey); failed {
+			return fmt.Errorf("an earlier request failed to save its response: %w", err)
 		}
 
 		// Earlier middleware runs again on a replay. Count its header lines now,
@@ -257,8 +339,9 @@ func New(config ...Config) fiber.Handler {
 
 		// Construct response
 		res := &response{
-			StatusCode: c.Res().StatusCode(),
-			Body:       c.Response().Body(),
+			StatusCode:  c.Res().StatusCode(),
+			Body:        c.Response().Body(),
+			Fingerprint: fingerprint,
 		}
 		{
 			// Read the header lines as the handler wrote them. The response
@@ -288,9 +371,16 @@ func New(config ...Config) fiber.Handler {
 			return fmt.Errorf("failed to marshal response: %w", err)
 		}
 
-		// Store response
-		if err := cfg.Storage.SetWithContext(c, entryKey, bs, cfg.Lifetime); err != nil {
-			return fmt.Errorf("failed to save response: %w", err)
+		// Store response. A context detached from cancellation drives the write:
+		// when the client goes away its request context is canceled, but the
+		// response has to be recorded anyway, or the next retry with this key
+		// would run the business write a second time. A genuine storage failure
+		// still returns an error and leaves a tombstone, so nothing is answered
+		// as recorded and no later request with this key runs the write again.
+		if err := cfg.Storage.SetWithContext(context.WithoutCancel(c.Context()), entryKey, bs, cfg.Lifetime); err != nil {
+			saveErr := fmt.Errorf("failed to save response: %w", err)
+			flights.fail(storageKey, err, cfg.Lifetime)
+			return saveErr
 		}
 
 		_ = ctxlocal.Set(c, localsKeyWasPutToCache, true)

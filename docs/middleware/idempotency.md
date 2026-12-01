@@ -22,16 +22,27 @@ func New(config ...Config) fiber.Handler
 func IsFromCache(c fiber.Ctx) bool
 func WasPutToCache(c fiber.Ctx) bool
 func NewMemoryLock() *MemoryLock
+func DefaultRequestFingerprint(c fiber.Ctx) string
+
+var (
+    ErrRequestInFlight
+    ErrFingerprintMismatch
+)
 
 type Locker interface {
     Lock(key string) error
     Unlock(key string) error
 }
+
+type TryLocker interface {
+    Locker
+    TryLock(key string) (bool, error)
+}
 ```
 
 `IsFromCache` reports whether the middleware replayed a stored response for the current request, and `WasPutToCache` whether it stored the response of the current request. Both are set as the middleware returns, so read them from a middleware registered before it, after `c.Next()`.
 
-`NewMemoryLock` returns the in-memory `Locker` the middleware uses by default. It only locks within the current process; implement `Locker` yourself to coordinate several instances. The middleware calls `Lock` before it runs the handler and `Unlock` once the request is done, so `Lock` has to block until the caller holds the key. `MemoryLock` lets at most 100 requests wait for one key and refuses the next with `ErrTooManyWaiters`, which answers `409 Conflict`.
+`NewMemoryLock` returns the in-memory `Locker` the middleware uses by default. It only locks within the current process; implement `Locker` yourself to coordinate several instances. The middleware calls `Lock` before it runs the handler and `Unlock` once the request is done, so `Lock` has to block until the caller holds the key. `MemoryLock` lets at most 100 requests wait for one key and refuses the next with `ErrTooManyWaiters`, which answers `409 Conflict`. It also implements `TryLocker`: when `RequestFingerprint` is set, the middleware probes the lock instead of waiting, so a request another one is still handling is refused with `ErrRequestInFlight` (`409 Conflict`) when its fingerprint differs, while an identical retry waits for the stored response. A custom `Locker` that does not implement `TryLocker` keeps every concurrent request waiting.
 
 ## Behavior
 
@@ -42,7 +53,10 @@ type Locker interface {
 * A streamed response that declares no length (`SendStreamWriter`, or `SendStream` without a size) is sent as it is produced and not stored, since storing it would mean reading it to its end first. The next request with that key runs the handler again. A stream of known length, such as `SendFile` serves, is read and stored like any other response when it is no longer than 1 MiB and delivers that length without an error; otherwise it is sent as read and not stored.
 * Cookies are not stored: `Set-Cookie` and the obsolete `Set-Cookie2` are left out of the stored response unless `KeepResponseHeaders` names them. The client that caused the miss still receives them, and a replay does not, so a retry after a lost response does not set the cookie. A stored entry is replayed through the same filter, so one that holds a cookie, written by an earlier version or under a configuration that named it, is replayed without it.
 * Later requests with the same key receive the stored response and the handler does not run. A request that arrives while the first is still running waits for `Lock` and then receives the stored response. A request that reaches the middleware again with a key it holds the lock of, by `RestartRouting` or by a second registration, does not wait for itself: it runs on, and the pass that took the lock stores the response. This holds for every idempotency middleware on the route, whatever its `Lock`, so a second registration with its own `Storage` stores nothing for a key the first one holds.
-* The key alone identifies a request, unless `KeyScope` is set. The method, path and body are not compared, so a retry with the same key but a different payload, or on another route, gets the original response, and so does anyone else who sends the key.
+* With `RequestFingerprint` set, each stored entry and each in-flight request carries the fingerprint of the request it belongs to. A later request with the same key but another fingerprint is answered `409 Conflict` (`ErrFingerprintMismatch` once the first response is stored, `ErrRequestInFlight` while it is still running) and its handler never runs, so the same key cannot trigger two different writes. A request with the same fingerprint waits like an ordinary retry and receives the stored response. A fingerprint function that returns the empty string opts that request out, and without `RequestFingerprint` the middleware behaves as before.
+* A request whose response cannot be stored fails, and the key is marked failed for `Lifetime`: waiters and retries that follow fail too instead of running the handler again, since the outcome of the write that failed to record cannot be told apart from one that never happened. The storage writes use a context detached from the request's, so a client that disconnects does not cancel the final write.
+* The handler lock is released only when the handler returns, not when the client gives up. A canceled or disconnected request keeps holding its key until the write it started finishes; a retry arriving in the meantime waits for the stored response and cannot start a second write.
+* The key alone identifies a request, unless `KeyScope` or `RequestFingerprint` is set. With neither, the method, path and body are not compared, so a retry with the same key but a different payload, or on another route, gets the original response, and so does anyone else who sends the key.
 * With `KeyScope`, a response is stored under the scope and the key together. A request replays only what was stored in its own scope, and a request in another scope that sends the same key runs the handler and stores a response of its own.
 * A key that fails `KeyHeaderValidate` is returned as an error to the error handler, which answers `500` unless the validator returns a `*fiber.Error`.
 * A request the server refused while reading it, such as one declaring a body over `BodyLimit`, runs no handler, so nothing is stored under its key and the retry with that key runs the handler.
@@ -111,6 +125,31 @@ app.Use(idempotency.New(idempotency.Config{
 
 The scope and the key are hashed together into the key the storage sees, so a user ID never appears in it and a long scope fits a storage that limits the length of its keys. Requests for which the function returns the same string share a scope, the empty string included, so return something for every request that has a key. Scoped and unscoped entries share one keyspace, so give an instance with `KeyScope` a storage of its own, or the same `KeyScope` to every instance that shares the storage.
 
+### Reject a Key Reused with Another Request
+
+`RequestFingerprint` records what each key was first used for. With the default function, the fingerprint covers the method, the target including the query, and the body: a key that returns with another payload, route or query is answered `409 Conflict`, whether the first request has finished or is still running. An identical retry still replays the stored response.
+
+```go
+app.Use(idempotency.New(idempotency.Config{
+    RequestFingerprint: idempotency.DefaultRequestFingerprint,
+}))
+```
+
+A function of your own can fingerprint selected fields instead, for example an account and an amount:
+
+```go
+app.Use(idempotency.New(idempotency.Config{
+    RequestFingerprint: func(c fiber.Ctx) string {
+        var body struct {
+            Account string `json:"account"`
+            Amount  int    `json:"amount"`
+        }
+        _ = c.Bind().Body(&body)
+        return fmt.Sprintf("%s:%d", body.Account, body.Amount)
+    },
+}))
+```
+
 ### Keep a Cookie
 
 A cookie is stored and replayed only when `KeepResponseHeaders` names it. Name the headers you want to replay, and scope the keys:
@@ -146,9 +185,10 @@ Idempotency keys are hidden in logs and error messages by default. Set `DisableV
 | KeyHeader           | `string`               | Header name containing the idempotency key.                                                                                             | `"X-Idempotency-Key"`                                              |
 | KeyHeaderValidate   | `func(string) error`   | Function to validate idempotency header syntax (e.g., UUID). The error it returns is passed to the error handler as is; the default one wraps `ErrInvalidIdempotencyKey`. | UUID length check (`36` characters)                                |
 | KeyScope            | `func(fiber.Ctx) string` | Returns the scope a key belongs to, such as the ID of the authenticated user. A response is stored and replayed per scope and key, so a key another user sent or guessed returns nothing stored for you. Requests for which it returns the same string share a scope, the empty one included. | `nil` (the key alone identifies a request)                         |
+| RequestFingerprint  | `func(fiber.Ctx) string` | Returns the fingerprint a request is recorded under. The same key with another fingerprint answers `409 Conflict`, and while the first request is running a different one fails immediately instead of waiting; an identical one waits and replays the stored response. Return the empty string to opt a request out. | `nil` (no fingerprint comparison)                                  |
 | KeepResponseHeaders | `[]string`             | List of headers to preserve from original response, matched case-insensitively. An empty list keeps all headers, like `nil`, but for `Set-Cookie` and `Set-Cookie2`, which are kept only when named. | `nil` (keep all headers but the cookies)                           |
 | DisableValueRedaction | `bool`                | Disables idempotency key redaction in logs and error messages. | `false`                                              |
-| Lock                | `Locker`               | Locks an idempotency key to prevent race conditions. The default only locks within this process. | `NewMemoryLock()` (in-memory locker)                               |
+| Lock                | `Locker`               | Locks an idempotency key to prevent race conditions. The default only locks within this process and implements `TryLocker`, which the fingerprint probe needs to refuse an in-flight conflict. A custom locker without `TryLock` makes every concurrent request wait. | `NewMemoryLock()` (in-memory locker)                               |
 | Storage             | `fiber.Storage`        | Stores response data by idempotency key. An entry is stored under `idempotency:` followed by the key, or by its digest with `KeyScope`, so the storage can be shared with other middleware. Responses stored by an earlier version are not replayed after the upgrade, so a retry with such a key runs the handler again, and the old entries expire on their own. The default store is private to this process and has no size limit. | In-memory storage                                                  |
 
 ## Default Config Values

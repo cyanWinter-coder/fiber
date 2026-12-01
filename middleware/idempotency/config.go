@@ -1,15 +1,58 @@
 package idempotency
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"time"
+
+	"github.com/gofiber/utils/v2"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/storage/memory"
 )
 
-var ErrInvalidIdempotencyKey = errors.New("invalid idempotency key")
+var (
+	ErrInvalidIdempotencyKey = errors.New("invalid idempotency key")
+
+	// ErrRequestInFlight is returned when a request carries an idempotency key
+	// another request, still running, holds: the stored response does not exist
+	// yet, so there is nothing to replay. An identical request waits instead and
+	// is answered when the first one finishes; this is returned only for one
+	// whose fingerprint differs, which can never take the stored response.
+	ErrRequestInFlight = fiber.NewError(fiber.StatusConflict, "a request with this idempotency key is still being processed")
+
+	// ErrFingerprintMismatch is returned when a request carries an idempotency
+	// key a completed request used, but a different request fingerprint: the key
+	// identifies one request, so reusing it for another is a conflict the client
+	// must resolve with a new key.
+	ErrFingerprintMismatch = fiber.NewError(fiber.StatusConflict, "the idempotency key was used with a different request")
+)
+
+// DefaultRequestFingerprint digests the parts of a request that identify the
+// operation it performs: its method, its target, including the query, and its
+// body. Two byte-identical requests produce one digest, any difference in those
+// parts another one; the headers and the peer are left out, as a retry may
+// pass other proxies and negotiate other headers without the operation
+// changing. The digest is fixed-length, so a body of any size costs the same
+// to store and to compare.
+func DefaultRequestFingerprint(c fiber.Ctx) string {
+	h := sha256.New()
+	// Written like the Vary digest: length-prefixed fields stay injective, so
+	// "a"+"bc" and "ab"+"c" cannot hash alike, and the stack buffer never escapes.
+	var lenBuf [binary.MaxVarintLen64]byte
+	write := func(field string) {
+		_, _ = h.Write(binary.AppendUvarint(lenBuf[:0], uint64(len(field)))) //nolint:errcheck // hash.Hash.Write for std hashes never errors
+		_, _ = h.Write(utils.UnsafeBytes(field))                             //nolint:errcheck // hash.Hash.Write for std hashes never errors
+	}
+	write(c.Method())
+	write(c.OriginalURL())
+	_, _ = h.Write(binary.AppendUvarint(lenBuf[:0], uint64(len(c.Body())))) //nolint:errcheck // hash.Hash.Write for std hashes never errors
+	_, _ = h.Write(c.Body())                                                //nolint:errcheck // hash.Hash.Write for std hashes never errors
+	return hex.EncodeToString(h.Sum(nil))
+}
 
 // Config defines the config for middleware.
 type Config struct {
@@ -42,6 +85,24 @@ type Config struct {
 	//
 	// Optional. Default: nil (the key alone identifies a request)
 	KeyScope func(c fiber.Ctx) string
+
+	// RequestFingerprint returns the fingerprint a request with an idempotency
+	// key is recorded under. A request that carries a key a completed request
+	// used is replayed only when its fingerprint matches the recorded one; a
+	// different fingerprint is answered with 409 Conflict. While the first
+	// request is still running, a request with a different fingerprint for the
+	// same key fails the same way instead of waiting, and one with the same
+	// fingerprint waits and receives the stored response.
+	//
+	// Returning the empty string opts the request out of fingerprinting: its
+	// response is stored and replayed keyed alone, as without this option, which
+	// keeps a custom function able to decline a request it cannot characterize.
+	//
+	// Optional. Default: nil, which keeps the key alone identifying a request:
+	// a retry with another payload or on another route receives the response the
+	// key first stored. Set it to DefaultRequestFingerprint, or to a function of
+	// your own, to reject such reuse with 409 Conflict.
+	RequestFingerprint func(c fiber.Ctx) string
 
 	// KeyHeader is the name of the header that contains the idempotency key.
 	//
@@ -90,6 +151,10 @@ var ConfigDefault = Config{
 	},
 
 	KeyScope: nil,
+
+	// RequestFingerprint stays nil by default: a request is identified by its
+	// key alone unless an application opts into fingerprint conflict detection.
+	RequestFingerprint: nil,
 
 	KeepResponseHeaders: nil,
 
