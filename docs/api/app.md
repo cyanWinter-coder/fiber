@@ -62,6 +62,8 @@ Unlike Express, Fiber does not strip the mount prefix. Inside the mounted app, `
 
 Passing a slice of prefixes mounts the sub-app under each of them (`app.Use([]string{"/john", "/jane"}, micro)`). Mounting an app onto itself panics.
 
+The mount prefix goes through the same path normalization as a route pattern (`normalizeRoutePattern`), using the top-level app's [`CaseSensitive`](./fiber.md#casesensitive) and [`StrictRouting`](./fiber.md#strictrouting) settings: on a case-insensitive app, `"/API/"` and `"/api"` spell one mount prefix, and a trailing slash is folded the way a `Use` prefix is. Escapes such as `/v1\:admin` are preserved as literal bytes. Several apps may still be mounted at one prefix; each keeps its own placeholder and its routes run in registration order, exactly as overlapping routes do. If registering the mount or running its `OnMount` hooks panics, the mount table and the method stacks are rolled back to their state before the call.
+
 :::note
 The routes of a mounted app are matched under the settings of the top-level app, at every nesting depth: its [`CaseSensitive`](./fiber.md#casesensitive), [`StrictRouting`](./fiber.md#strictrouting) and [`UnescapePath`](./fiber.md#unescapepath) apply, not the sub-app's own and not those of the app it is mounted on. A sub-app that relies on one of them for its routes needs the top-level app to set it too. The settings that handlers read at request time, such as `JSONEncoder`, `StructValidator` and `PassLocalsToViews`, and those of the server itself, such as `BodyLimit`, come from the top-level app as well.
 
@@ -106,6 +108,28 @@ func main() {
 :::caution
 Mounting order is important for `MountPath`. To get mount paths properly, you should start mounting from the deepest app.
 :::
+
+### Unmount
+
+`Unmount` detaches a sub-app previously mounted with [`Use`](#use) at `prefix`. It reverses the mount in full: the mount table entries the mount added (including the apps nested inside the sub-app), the mount placeholder route, and — once the app has started and the sub-app's routes have been cloned into the stacks — every cloned route tagged with that mount's owner are removed. Routes the top-level app registered at the same prefix answer again afterwards.
+
+The prefix is normalized with the same rules as mounting, so a different case spelling or a trailing slash still finds the mount (`app.Unmount("/API")` removes a mount registered as `"/api"` on a case-insensitive app). `Unmount` panics when no sub-app is mounted at the normalized prefix and leaves every table untouched in that case. After the app has started it rebuilds the route tree from the surviving routes; like [`RemoveRoute`](#removeroute), calling it while requests are in flight carries the same thread-safety contract as `RebuildTree`.
+
+```go title="Signature"
+func (app *App) Unmount(prefix string) Router
+```
+
+```go title="Example"
+app := fiber.New()
+micro := fiber.New()
+micro.Get("/doe", func(c fiber.Ctx) error { return c.SendString("doe") })
+
+app.Use("/api", micro)
+// GET /api/doe -> 200
+
+app.Unmount("/api")
+// GET /api/doe -> 404
+```
 
 ### Group
 

@@ -5,6 +5,7 @@
 package fiber
 
 import (
+	"fmt"
 	"maps"
 	"slices"
 	"sort"
@@ -19,13 +20,6 @@ import (
 type mountFields struct {
 	// Mounted and main apps
 	appList map[string]*App
-	// Prefix of app if it was mounted
-	mountPath string
-	// Apps mounted through a domain router. They are kept out of appList
-	// because that map is keyed by path alone: two apps mounted at the same
-	// path for different hosts would displace each other, and a lookup would
-	// answer for hosts the domain pattern rejects.
-	domainAppList []domainMountedApp
 	// Routes that arrived from a mount which registers no automatic HEAD
 	// routes, kept by route because a path can belong to a mount and to this
 	// app at once
@@ -38,6 +32,13 @@ type mountFields struct {
 	// apps its path was composed by. Two sibling mounts can name one constraint
 	// differently, and a route is only ever bound by the one its own app has.
 	routeConstraints map[*Route][]CustomConstraint
+	// Prefix of app if it was mounted
+	mountPath string
+	// Apps mounted through a domain router. They are kept out of appList
+	// because that map is keyed by path alone: two apps mounted at the same
+	// path for different hosts would displace each other, and a lookup would
+	// answer for hosts the domain pattern rejects.
+	domainAppList []domainMountedApp
 	// Ordered keys of apps (sorted by key length for Render)
 	appListKeys []string
 	// guards one-time generation of appListKeys
@@ -46,6 +47,10 @@ type mountFields struct {
 	subAppsRoutesAdded sync.Once
 	// check mounted sub-apps
 	subAppsProcessed sync.Once
+	// routesExpanded records whether subAppsRoutesAdded has run, which
+	// sync.Once cannot be asked directly: an unmount past that point would leave
+	// the sub-app's already-cloned routes in the live stacks.
+	routesExpanded bool
 	// Whether this app's routes only answer for the hostnames the mount they
 	// came from matches, which is true of the wrapper a domain mount builds
 	hostScopedRoutes bool
@@ -172,39 +177,156 @@ func newMountFields(app *App) *mountFields {
 	}
 }
 
+// normalizeMountPath applies the routing rules to a mount prefix the same call
+// register applies to a route, and returns the two forms the mount machinery
+// uses:
+//
+//   - pretty is the appList key and the registered prefix: rooted, case-folded
+//     and with a trailing slash dropped the way this app's config dictates, but
+//     still carrying escapes (so a literal colon keeps its backslash). It is
+//     what mountCoversPath normalizes again at request time, so a mount at
+//     "/API/" and one at "/api" on a case-insensitive app spell one key rather
+//     than two nodes only the first of which is reachable.
+//   - raw preserves the pattern as written, which addPrefixToRoute re-parses for
+//     parameter names and escapes when the mounted routes are expanded.
+//
+//nolint:nonamedreturns // names distinguish the forms
+func (app *App) normalizeMountPath(prefix string) (raw, pretty string) {
+	raw, pretty, _ = normalizeRoutePattern(prefix, &app.config, true)
+	return raw, pretty
+}
+
+// mountEntry is one prefix a mount occupies in appList, with the app that
+// answers for it and the previous occupant so a failed mount can put the table
+// back exactly as it was.
+type mountEntry struct {
+	app     *App
+	prevApp *App
+	path    string
+	// existed records whether the key was occupied before this mount staged it.
+	existed bool
+}
+
+// prepareMount validates a mount and stages the appList changes it would make,
+// without publishing them.
+//
+// The appList keys keep the prettified spelling (escapes intact), the way
+// mountCoversPath expects: an escaped colon is a literal byte there and the
+// coverage check normalizes the key itself under this app's routing rules. What
+// is shared with route registration is normalizeRoutePattern, applied to the
+// prefix before it is composed and registered, so the placeholder and the
+// lookup keys fold case and a trailing slash the same way a route does — a
+// mount at "/API/" and one at "/api" on a case-insensitive app land on one
+// spelling instead of two nodes only the first of which is reachable. Several
+// apps may still be mounted at one prefix; each keeps its own placeholder
+// route and is reached in registration order, the semantics route registration
+// already offers. The table is read under the lock a commit uses, so the
+// staged previous occupants are captured atomically.
+func (app *App) prepareMount(prefix string, subApp *App) (string, []mountEntry) {
+	raw, pretty := app.normalizeMountPath(prefix)
+
+	entries := make([]mountEntry, 0, len(subApp.mountFields.appList))
+
+	app.mutex.Lock()
+	defer app.mutex.Unlock()
+
+	for mountedPrefixes, mounted := range subApp.mountFields.appList {
+		// getGroupPath composes the prettified prefix with each of the
+		// sub-app's own keys; mountCoversPath normalizes a key again at request
+		// time, so case and slash folding stay in step with the routes
+		// registered from the same prefix.
+		path := getGroupPath(pretty, mountedPrefixes)
+
+		occupant, ok := app.mountFields.appList[path]
+		entries = append(entries, mountEntry{app: mounted, prevApp: occupant, path: path, existed: ok})
+	}
+
+	return raw, entries
+}
+
+// commitMount publishes the staged appList entries. The caller must hold
+// app.mutex and run before startup; mountStartupProcess flattens and expands
+// this list once, so nothing reads a half-applied mount.
+func (app *App) commitMount(entries []mountEntry) {
+	for i := range entries {
+		app.mountFields.appList[entries[i].path] = entries[i].app
+		// MountPath reports where an app was mounted; the last composed prefix
+		// wins, as it did when mounts wrote the list directly.
+		entries[i].app.mountFields.mountPath = entries[i].path
+	}
+}
+
+// rollbackMount restores the entries a failed mount had published, putting back
+// each previous occupant and deleting a key the mount introduced. It runs on
+// the panic path, so a failure leaves the table the mount started with rather
+// than a mix of old and new prefixes.
+func (app *App) rollbackMount(entries []mountEntry) {
+	for i := range entries {
+		if entries[i].existed {
+			app.mountFields.appList[entries[i].path] = entries[i].prevApp
+		} else {
+			delete(app.mountFields.appList, entries[i].path)
+		}
+	}
+}
+
+// applyMount runs the whole mount as one transaction: the appList changes, the
+// placeholder route and the OnMount hooks either all take effect or none do.
+// register and the hooks can panic, and any such panic has to leave both the
+// routing table and appList exactly as they were before the call.
+func (app *App) applyMount(rawPrefix string, subApp *App, entries []mountEntry) {
+	// Snapshot the method stacks before the placeholder is registered. A USE
+	// route is copied into every stack, and a panic partway through register or
+	// in an OnMount hook would otherwise leave the copies it managed to file.
+	app.mutex.Lock()
+	stackSnapshot := make([][]*Route, len(app.stack))
+	for m := range app.stack {
+		stackSnapshot[m] = slices.Clone(app.stack[m])
+	}
+	app.commitMount(entries)
+	app.mutex.Unlock()
+
+	committed := false
+	defer func() {
+		if !committed {
+			app.mutex.Lock()
+			app.rollbackMount(entries)
+			app.stack = stackSnapshot
+			app.mutex.Unlock()
+		}
+	}()
+
+	// register mounted group. The group carries the raw prefix so addPrefixToRoute
+	// re-parses escapes and parameters as written; the lookup keys above are the
+	// prettified forms the router matches.
+	mountGroup := &Group{Prefix: rawPrefix, app: subApp}
+	app.register([]string{methodUse}, rawPrefix, mountGroup)
+
+	if err := subApp.hooks.executeOnMountHooks(app); err != nil {
+		panic(err)
+	}
+	committed = true
+}
+
 // Mount attaches another app instance as a sub-router along a routing path.
 // It's very useful to split up a large API as many independent routers and
 // compose them as a single service using Mount. The fiber's error handler and
 // any of the fiber's sub apps are added to the application's error handlers
 // to be invoked on errors that happen within the prefix route.
+//
+// The prefix is normalized with the same rules a registered route uses, so a
+// mount at "/API" and one at "/api" on a case-insensitive app share one
+// spelling instead of producing a node the lookup never reaches. Several apps
+// may be mounted at one prefix; each keeps its own routes and is reached in
+// registration order. If the placeholder route or an OnMount hook fails, the
+// mount changes neither the routing table nor the mount table.
 func (app *App) mount(prefix string, subApp *App) Router {
 	if subApp == app {
 		panic("fiber: an app cannot be mounted onto itself")
 	}
 
-	prefix = utils.TrimRight(prefix, '/')
-	if prefix == "" {
-		prefix = "/"
-	}
-
-	app.mutex.Lock()
-	// Support for configs of mounted-apps and sub-mounted-apps
-	for mountedPrefixes, subApp := range subApp.mountFields.appList {
-		path := getGroupPath(prefix, mountedPrefixes)
-
-		subApp.mountFields.mountPath = path
-		app.mountFields.appList[path] = subApp
-	}
-	app.mutex.Unlock()
-
-	// register mounted group
-	mountGroup := &Group{Prefix: prefix, app: subApp}
-	app.register([]string{methodUse}, prefix, mountGroup)
-
-	// Execute onMount hooks
-	if err := subApp.hooks.executeOnMountHooks(app); err != nil {
-		panic(err)
-	}
+	rawPrefix, entries := app.prepareMount(prefix, subApp)
+	app.applyMount(rawPrefix, subApp, entries)
 
 	return app
 }
@@ -213,32 +335,126 @@ func (app *App) mount(prefix string, subApp *App) Router {
 // It's very useful to split up a large API as many independent routers and
 // compose them as a single service using Mount.
 func (grp *Group) mount(prefix string, subApp *App) Router {
+	if subApp == grp.app {
+		panic("fiber: an app cannot be mounted onto itself")
+	}
+
 	groupPath := getGroupPath(grp.Prefix, prefix)
-	groupPath = utils.TrimRight(groupPath, '/')
-	if groupPath == "" {
-		groupPath = "/"
-	}
-
-	grp.app.mutex.Lock()
-	// Support for configs of mounted-apps and sub-mounted-apps
-	for mountedPrefixes, subApp := range subApp.mountFields.appList {
-		path := getGroupPath(groupPath, mountedPrefixes)
-
-		subApp.mountFields.mountPath = path
-		grp.app.mountFields.appList[path] = subApp
-	}
-	grp.app.mutex.Unlock()
-
-	// register mounted group
-	mountGroup := &Group{Prefix: groupPath, app: subApp}
-	grp.app.register([]string{methodUse}, groupPath, mountGroup)
-
-	// Execute onMount hooks
-	if err := subApp.hooks.executeOnMountHooks(grp.app); err != nil {
-		panic(err)
-	}
+	rawPrefix, entries := grp.app.prepareMount(groupPath, subApp)
+	grp.app.applyMount(rawPrefix, subApp, entries)
 
 	return grp
+}
+
+// Unmount detaches the sub-app previously mounted at prefix. It reverses a
+// Mount in full: the mount's placeholder route (or, once the app has started,
+// the routes cloned out of the sub-app and tagged with its ownership), the
+// prefixes it added to the mount table and its provenance records are removed,
+// so the parent routes that existed before the mount answer again. After the
+// app has started the routing tree is rebuilt from the surviving routes, like
+// RemoveRoute documents for ordinary routes; calling it while requests are in
+// flight carries the same contract as RebuildTree. Unmount panics when no
+// sub-app is mounted at the normalized prefix, and leaves every table
+// untouched in that case.
+func (app *App) Unmount(prefix string) Router {
+	_, pretty := app.normalizeMountPath(prefix)
+
+	app.mutex.Lock()
+	defer app.mutex.Unlock()
+
+	subApp, ok := app.mountFields.appList[pretty]
+	if !ok || pretty == "" {
+		panic(fmt.Sprintf("unmount: no app mounted at %q", prefix))
+	}
+
+	app.removeMountLocked(pretty, subApp)
+	if app.subAppsRoutesAddedDone() {
+		app.buildTree()
+	}
+	return app
+}
+
+// removeMountLocked deletes everything one mount added: the mount table
+// entries the sub-app and its own mounted apps occupy, the placeholder route
+// and any routes cloned out of the sub-app. Before startup only the
+// placeholder exists; afterwards the owner map tags each cloned route, which is
+// how the clones belonging to this mount are told apart from this app's own
+// routes and another mount's. prettyKey is the appList key (escapes preserved);
+// the placeholder is matched by its normalized Route.path. The caller holds
+// app.mutex.
+func (app *App) removeMountLocked(prettyKey string, subApp *App) {
+	// Drop the prefixes of the sub-app and of every app mounted below it; these
+	// are exactly the keys prepareMount staged for the mount, recomputed from the
+	// sub-app's own table so a nested mount is removed together with its parent.
+	for mountedPrefixes, mounted := range subApp.mountFields.appList {
+		path := getGroupPath(prettyKey, mountedPrefixes)
+		if occupant, ok := app.mountFields.appList[path]; ok && occupant == mounted {
+			delete(app.mountFields.appList, path)
+		}
+	}
+	// The root key ("") always names this app itself and is never a mount target.
+	app.mountFields.appList[""] = app
+
+	// The set of apps the removed mount brought in: the sub-app and the apps
+	// mounted below it. A route whose owner is in this set belongs to the mount.
+	ownerSet := make(map[*App]struct{}, len(subApp.mountFields.appList))
+	for _, mounted := range subApp.mountFields.appList {
+		ownerSet[mounted] = struct{}{}
+	}
+	// The placeholder's Route.path is the normalized (unescaped) form, whereas
+	// the appList key keeps escapes; compare against both so an escaped prefix
+	// such as `/v1\:admin` matches its own placeholder.
+	placeholderClean := app.normalizePath(prettyKey)
+	// After startup the removed clones are real entries the live handler count
+	// includes, so their handlers are subtracted the way deleteRoute does.
+	// Before it, the count is recomputed from the surviving routes at startup.
+	expanded := app.subAppsRoutesAddedDone()
+
+	for m := range app.stack {
+		app.stack[m] = slices.DeleteFunc(app.stack[m], func(route *Route) bool {
+			remove := false
+			// The mount placeholder, present until startup expands it.
+			if route.mount && (route.path == prettyKey || route.path == placeholderClean) {
+				remove = true
+			} else if owner := app.routeOwner(route); owner != nil {
+				// A route cloned out of one of the removed apps.
+				if _, isMounted := ownerSet[owner]; isMounted {
+					remove = true
+				}
+			}
+			if remove {
+				app.forgetRouteProvenance(route)
+				if expanded && !route.use {
+					atomic.AddUint32(&app.handlersCount, ^uint32(len(route.Handlers)-1)) //nolint:gosec // G115 - handler count is always small
+				}
+			}
+			return remove
+		})
+	}
+	app.hasRoutesRefreshed = true
+	// The cached key list is only generated at startup; invalidate it if a caller
+	// forced one early, so it cannot name a prefix that no longer exists.
+	app.mountFields.appListKeys = app.mountFields.appListKeys[:0]
+	app.mountFields.appListKeysOnce = sync.Once{}
+	// Release the sub-app's own mount position, but only when it still records
+	// the prefix being removed: a re-mount elsewhere may have moved it already.
+	if subApp.mountFields.mountPath == prettyKey {
+		subApp.mountFields.mountPath = ""
+	}
+}
+
+// forgetRouteProvenance drops the per-route ownership, HEAD and constraint
+// records of a route removed with its mount, so no map keeps a pointer to it.
+func (app *App) forgetRouteProvenance(route *Route) {
+	delete(app.mountFields.routeOwners, route)
+	delete(app.mountFields.routeConstraints, route)
+	delete(app.mountFields.noAutoHeadRoutes, route)
+}
+
+// subAppsRoutesAddedDone reports whether the sub-app routes have already been
+// expanded into this app's stacks, after which an unmount rebuilds the tree.
+func (app *App) subAppsRoutesAddedDone() bool {
+	return app.mountFields.routesExpanded
 }
 
 // domainOwner is the domain-mounted app a request belongs to, and how deep the
@@ -900,4 +1116,8 @@ func (app *App) processSubAppsRoutes() {
 		}
 	}
 	atomic.StoreUint32(&app.handlersCount, handlersCount)
+	// Record that the flattened routes are live: sync.Once exposes no state,
+	// and Unmount needs to know the placeholder was consumed and the clones are
+	// the routes in the stacks so it can remove them and rebuild the tree.
+	app.mountFields.routesExpanded = true
 }
